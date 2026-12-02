@@ -896,4 +896,4 @@ function cevMin_(hhmm) {
 
 function cevHora_(min) {
   return Math.floor(min / 60) + ':' + ('0' + (min % 60)).slice(-2);
-}
+}

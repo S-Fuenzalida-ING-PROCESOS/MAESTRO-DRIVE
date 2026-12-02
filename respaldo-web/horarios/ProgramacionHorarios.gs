@@ -642,4 +642,4 @@ function phrMin_(h) {
   if (!m || +m[1] > 23 || +m[2] > 59) return null;
   return (+m[1]) * 60 + (+m[2]);
 }
-function phrHora_(min) { return Math.floor(min / 60) + ':' + ('0' + (min % 60)).slice(-2); }
+function phrHora_(min) { return Math.floor(min / 60) + ':' + ('0' + (min % 60)).slice(-2); }
