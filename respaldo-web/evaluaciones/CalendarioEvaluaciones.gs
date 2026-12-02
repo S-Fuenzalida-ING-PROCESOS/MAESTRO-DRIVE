@@ -19,6 +19,9 @@
  *     "CLAS 10:30-13:20", "AYUD 13:30-15:20", "LAB/TALLER 8:30-10:20",
  *     "TARDE 19:30-21:20", "EXAM 9:30-11:20"
  *   Si una celda tiene más de una, se separan con ", ".
+ * - Listas cruzadas: cada celda modificada del mandante se copia tal cual a
+ *   la misma fecha de las filas NO mandantes con el mismo LC, para que
+ *   mandante y no mandante no difieran en evaluaciones.
  *
  * Cómo abrirlo:
  *   a) Menú de la planilla: agregar en onOpen()
@@ -268,6 +271,7 @@ function cevAgregar(items) {
       const text = cevStr_(cell.getDisplayValue());
       const ya = cevParsearCelda_(text).entries.some(en => en.token === token);
       if (!ya) cell.setValue(text ? text + ', ' + token : token);
+      cevReplicarLC_(ctx, loc);
       out.push(cevCeldaResultado_(ctx, loc, it));
     });
     return { ok: true, cells: out };
@@ -280,6 +284,7 @@ function cevEliminar(item) {
     const cell = ctx.sh.getRange(loc.row, loc.col);
     const text = cevStr_(cell.getDisplayValue());
     cell.setValue(cevQuitarToken_(text, item.token));
+    cevReplicarLC_(ctx, loc);
     return { ok: true, cells: [cevCeldaResultado_(ctx, loc, item)] };
   });
 }
@@ -296,6 +301,7 @@ function cevMover(item, destino) {
     const locA = cevUbicar_(ctx, item);
     const cellA = ctx.sh.getRange(locA.row, locA.col);
     cellA.setValue(cevQuitarToken_(cevStr_(cellA.getDisplayValue()), item.token));
+    cevReplicarLC_(ctx, locA);
 
     const locB = cevUbicar_(ctx, nuevo);
     const cellB = ctx.sh.getRange(locB.row, locB.col);
@@ -303,6 +309,7 @@ function cevMover(item, destino) {
     if (!cevParsearCelda_(textB).entries.some(en => en.token === nuevoToken)) {
       cellB.setValue(textB ? textB + ', ' + nuevoToken : nuevoToken);
     }
+    cevReplicarLC_(ctx, locB);
 
     return { ok: true, cells: [cevCeldaResultado_(ctx, locA, item), cevCeldaResultado_(ctx, locB, nuevo)] };
   });
@@ -318,12 +325,14 @@ function cevMoverVarios(lista) {
       const locA = cevUbicar_(ctx, x.item);
       const cellA = ctx.sh.getRange(locA.row, locA.col);
       cellA.setValue(cevQuitarToken_(cevStr_(cellA.getDisplayValue()), x.item.token));
+      cevReplicarLC_(ctx, locA);
       const locB = cevUbicar_(ctx, nuevo);
       const cellB = ctx.sh.getRange(locB.row, locB.col);
       const textB = cevStr_(cellB.getDisplayValue());
       if (!cevParsearCelda_(textB).entries.some(en => en.token === nuevoToken)) {
         cellB.setValue(textB ? textB + ', ' + nuevoToken : nuevoToken);
       }
+      cevReplicarLC_(ctx, locB);
       out.push(cevCeldaResultado_(ctx, locA, x.item), cevCeldaResultado_(ctx, locB, nuevo));
     });
     return { ok: true, cells: out };
@@ -338,6 +347,7 @@ function cevEliminarVarios(items) {
       const loc = cevUbicar_(ctx, item);
       const cell = ctx.sh.getRange(loc.row, loc.col);
       cell.setValue(cevQuitarToken_(cevStr_(cell.getDisplayValue()), item.token));
+      cevReplicarLC_(ctx, loc);
       out.push(cevCeldaResultado_(ctx, loc, item));
     });
     return { ok: true, cells: out };
@@ -393,6 +403,48 @@ function cevConLock_(fn) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/************************************************************
+ * LISTAS CRUZADAS (mandante → no mandante)
+ ************************************************************/
+
+/**
+ * Copia el contenido actual de la celda (loc) a la misma columna de fecha en
+ * las filas NO mandantes (CURSO MANDANTE distinto de "SI") con el mismo LC.
+ */
+function cevReplicarLC_(ctx, loc) {
+  const filas = cevFilasNoMandante_(ctx, loc.row);
+  if (!filas.length) return 0;
+  const valor = ctx.sh.getRange(loc.row, loc.col).getDisplayValue();
+  filas.forEach(r => ctx.sh.getRange(r, loc.col).setValue(valor));
+  return filas.length;
+}
+
+/** Filas no mandantes de la misma lista cruzada. Se leen una vez por llamada. */
+function cevFilasNoMandante_(ctx, row) {
+  if (ctx.idx.lc < 0) return [];
+  if (!ctx.listasCruzadas) {
+    const last = cevUltimaFilaConDatos_(ctx.sh, ctx.idx.codigo + 1, ctx.headerRow);
+    const n = last - ctx.headerRow;
+    const lc = n > 0 ? ctx.sh.getRange(ctx.headerRow + 1, ctx.idx.lc + 1, n, 1).getDisplayValues() : [];
+    const md = n > 0 ? ctx.sh.getRange(ctx.headerRow + 1, ctx.idx.cursoMandante + 1, n, 1).getDisplayValues() : [];
+    ctx.listasCruzadas = lc.map((v, i) => ({
+      row: ctx.headerRow + 1 + i,
+      lc: cevClaveLC_(v[0]),
+      mandante: cevNorm_(md[i][0]) === 'SI'
+    }));
+  }
+  const yo = ctx.listasCruzadas.find(x => x.row === row);
+  if (!yo || !yo.lc) return [];
+  return ctx.listasCruzadas.filter(x => x.row !== row && x.lc === yo.lc && !x.mandante).map(x => x.row);
+}
+
+/** Valor de LC comparable; vacío si la celda no trae una lista cruzada válida. */
+function cevClaveLC_(v) {
+  const t = cevNorm_(v);
+  if (!t || /^(#|N\/A$|-$|—$|NO$)/.test(t)) return '';
+  return t;
 }
 
 function cevCeldaResultado_(ctx, loc, it) {

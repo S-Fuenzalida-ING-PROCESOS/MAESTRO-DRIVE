@@ -10,7 +10,9 @@
  * - Horario: columnas Lunes..Viernes con el formato que ya usa MAESTRO:
  *     "CLAS 10:30-13:20", "AYUD 13:30-15:20, LAB/TALLER 15:30-17:20"
  *   Bloques de 50 min de 8:30 a 19:20.
- *   Cada cambio en la página reescribe solo la celda de ese curso y día.
+ *   Cada cambio en la página reescribe la celda de ese curso y día, y copia
+ *   el mismo texto a las filas NO mandantes de su lista cruzada (misma LC),
+ *   para que mandante y no mandante no difieran en horario.
  * - Disponibilidad docente: columnas LUNES..VIERNES.
  *
  * Reglas de disponibilidad (validación en la página):
@@ -271,6 +273,7 @@ function phrModificar(ops) {
     });
 
     const cells = [];
+    let replicadas = 0;
     Object.keys(grupos).forEach(k => {
       const g = grupos[k];
       const row = phrUbicarFila_(ctx, g.op);
@@ -282,12 +285,15 @@ function phrModificar(ops) {
         if (x.accion === 'remove') set.delete(x.b); else set.add(x.b);
         p.bloques[x.type] = Array.from(set).sort((a, b) => a - b);
       });
-      cell.setValue(phrArmarCeldaHorario_(p));
+      const texto = phrArmarCeldaHorario_(p);
+      cell.setValue(texto);
+      // Lista cruzada: mismo horario en las filas no mandantes (misma LC).
+      phrFilasNoMandante_(ctx, row).forEach(r => { ctx.sh.getRange(r, col).setValue(texto); replicadas++; });
       const nuevo = phrParsearCeldaHorario_(phrStr_(cell.getDisplayValue()));
       cells.push({ courseId: String(row), oldCourseId: String(g.op.courseId), dia: g.dia, bloques: nuevo.bloques, resto: nuevo.resto });
     });
     SpreadsheetApp.flush();
-    return { ok: true, cells };
+    return { ok: true, cells, replicadas };
   } finally {
     lock.releaseLock();
   }
@@ -311,6 +317,39 @@ function phrUbicarFila_(ctx, it) {
     }
   }
   throw new Error(`No se encontró ${it.codigo} sec. ${it.seccion} en ${ctx.sh.getName()}. Recarga la página.`);
+}
+
+/************************************************************
+ * LISTAS CRUZADAS (mandante → no mandante)
+ ************************************************************/
+
+/**
+ * Filas NO mandantes (CURSO MANDANTE distinto de "SI") con el mismo valor en
+ * la columna LC que la fila dada. Se leen una vez por llamada y se guardan en ctx.
+ */
+function phrFilasNoMandante_(ctx, row) {
+  if (ctx.idx.lc < 0) return [];
+  if (!ctx.listasCruzadas) {
+    const last = phrUltimaFila_(ctx.sh, ctx.idx.codigo + 1, ctx.headerRow);
+    const n = last - ctx.headerRow;
+    const lc = n > 0 ? ctx.sh.getRange(ctx.headerRow + 1, ctx.idx.lc + 1, n, 1).getDisplayValues() : [];
+    const md = n > 0 ? ctx.sh.getRange(ctx.headerRow + 1, ctx.idx.cursoMandante + 1, n, 1).getDisplayValues() : [];
+    ctx.listasCruzadas = lc.map((v, i) => ({
+      row: ctx.headerRow + 1 + i,
+      lc: phrClaveLC_(v[0]),
+      mandante: phrNorm_(md[i][0]) === 'SI'
+    }));
+  }
+  const yo = ctx.listasCruzadas.find(x => x.row === row);
+  if (!yo || !yo.lc) return [];
+  return ctx.listasCruzadas.filter(x => x.row !== row && x.lc === yo.lc && !x.mandante).map(x => x.row);
+}
+
+/** Valor de LC comparable; vacío si la celda no trae una lista cruzada válida. */
+function phrClaveLC_(v) {
+  const t = phrNorm_(v);
+  if (!t || /^(#|N\/A$|-$|—$|NO$)/.test(t)) return '';
+  return t;
 }
 
 /************************************************************

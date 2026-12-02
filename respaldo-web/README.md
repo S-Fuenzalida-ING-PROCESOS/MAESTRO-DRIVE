@@ -15,6 +15,7 @@ Versión respaldada: la que estaba implementada al 19-11-2026.
 - El archivo HTML debe llamarse **exactamente** `CalendarioEvaluaciones` o `ProgramacionHorarios` (sin `.html`; Apps Script lo agrega solo).
 - Ambas leen la planilla del MAESTRO por ID, en `SOURCE_SPREADSHEET_ID` al inicio del `.gs` (`1cmytVU4wEEMPz-E2Q7lJozkynGJCLpOHcIVRaemh1Pg`). Si el MAESTRO cambia de archivo, actualizar ese ID en los dos `.gs`.
 - Las columnas se ubican por nombre de encabezado, no por posición, así que agregar columnas auxiliares en MAESTRO no las afecta.
+- **Listas cruzadas:** las apps muestran solo las filas con CURSO MANDANTE = SI, pero cada cambio de horario (columnas Lunes…Viernes) o de evaluación (columnas de fecha) se copia también a las filas no mandantes con el mismo valor en la columna **LC**. Así mandante y no mandante no quedan distintos. Las filas sin LC, o con un error como `#N/A`, no se replican.
 
 ## Pasos para implementar (cada app por separado)
 
