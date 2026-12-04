@@ -19,6 +19,9 @@
  *     "CLAS 10:30-13:20", "AYUD 13:30-15:20", "LAB/TALLER 8:30-10:20",
  *     "TARDE 19:30-21:20", "EXAM 9:30-11:20"
  *   Si una celda tiene más de una, se separan con ", ".
+ * - Los cambios se hacen solo en la página (con "Deshacer"). El botón
+ *   ACTUALIZAR MAESTRO envía las celdas (curso, fecha) que cambiaron
+ *   (cevActualizarMaestro). cevAgregar/cevMover/... quedan por compatibilidad.
  * - Listas cruzadas: cada celda modificada del mandante se copia tal cual a
  *   la misma fecha de las filas NO mandantes con el mismo LC, para que
  *   mandante y no mandante no difieran en evaluaciones.
@@ -352,6 +355,53 @@ function cevEliminarVarios(items) {
     });
     return { ok: true, cells: out };
   });
+}
+
+/**
+ * Botón ACTUALIZAR MAESTRO.
+ * cambios: [{ courseId, codigo, seccion, date,
+ *             tokens:   ['CLAS 10:30-12:20', 'EXAM 9:30-11:20', ...]  ← lo que hay en la página
+ *             original: [...] }]                                     ← lo que se leyó del MAESTRO
+ * Si alguna celda ya no coincide con "original" (alguien la editó después de
+ * cargar la página), no escribe nada y devuelve { conflictos }, salvo forzar = true.
+ * Conserva el texto no reconocido de cada celda y replica a los no mandantes (LC).
+ */
+function cevActualizarMaestro(cambios, forzar) {
+  return cevConLock_(ctx => {
+    const plan = [], conflictos = [];
+    (cambios || []).forEach(cb => {
+      const tokens = (cb.tokens || []).map(cevStr_).filter(Boolean);
+      const texto = tokens.join(', ');
+      const p = cevParsearCelda_(texto);
+      if (p.resto || p.entries.length !== tokens.length) throw new Error('Evaluación no válida en ' + cb.codigo + '-' + cb.seccion + ': "' + texto + '".');
+      p.entries.forEach(en => {
+        if (en.inicio) cevValidarToken_({ type: en.type, date: cb.date, inicio: en.inicio, fin: en.fin });
+        else cevValidarToken_({ type: en.type, date: cb.date });
+      });
+      const loc = cevUbicar_(ctx, cb);
+      const cell = ctx.sh.getRange(loc.row, loc.col);
+      const actualTxt = cevStr_(cell.getDisplayValue());
+      const actual = cevParsearCelda_(actualTxt);
+      if (!forzar && cevFirmaTokens_(actual.entries.map(e => e.token)) !== cevFirmaTokens_(cb.original)) {
+        conflictos.push({ codigo: cevStr_(cb.codigo), seccion: cevStr_(cb.seccion), date: cb.date, actual: actualTxt });
+      }
+      plan.push({ cb, loc, cell, nuevo: p.entries.map(e => e.token).concat(actual.resto ? [actual.resto] : []).join(', ') });
+    });
+    if (conflictos.length) return { ok: false, conflictos };
+
+    const out = [];
+    let replicadas = 0;
+    plan.forEach(x => {
+      x.cell.setValue(x.nuevo);
+      replicadas += cevReplicarLC_(ctx, x.loc);
+      out.push(cevCeldaResultado_(ctx, x.loc, x.cb));
+    });
+    return { ok: true, cells: out, replicadas };
+  });
+}
+
+function cevFirmaTokens_(l) {
+  return (l || []).map(cevStr_).filter(Boolean).sort().join('¦');
 }
 
 /**

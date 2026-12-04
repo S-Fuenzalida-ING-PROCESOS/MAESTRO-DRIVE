@@ -32,6 +32,12 @@
   .save-state { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 12px; background: rgba(255,255,255,.18); }
   .save-state.saving { background: #ffd54f; color: #333; }
   .save-state.error { background: #ef5350; }
+  .save-state.dirty { background: #ff9800; color: #fff; }
+  .hbtn:disabled { opacity: .45; cursor: default; }
+  .hbtn:disabled:hover { background: rgba(255,255,255,.18); }
+  .hbtn.primary { background: #ffd54f; color: #3a2a00; border-color: #ffca28; font-weight: 800; }
+  .hbtn.primary:not(:disabled):hover { background: #ffca28; }
+  .hbtn.primary:disabled:hover { background: #ffd54f; }
 
   /* ── Barra de controles ── */
   .toolbar { background: #fff; padding: 10px 20px; display: flex; flex-wrap: wrap; gap: 14px 22px; align-items: center; box-shadow: 0 2px 6px rgba(0,0,0,.06); position: sticky; top: 0; z-index: 20; }
@@ -129,6 +135,8 @@
   .prueba-tag { display: flex; gap: 3px; justify-content: space-between; align-items: flex-start; padding: 4px 5px; border-radius: 5px; border-left: 3px solid #999; font-size: 10.5px; font-weight: 600; cursor: grab; line-height: 1.25; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
   .prueba-tag:hover { box-shadow: 0 2px 6px rgba(0,0,0,.18); }
   .prueba-tag.pending { opacity: .55; }
+  .prueba-tag.nuevo { box-shadow: inset 0 0 0 2px #1565c0; }
+  .prueba-tag.nuevo .prueba-codigo::after { content: ' ✎'; color: #1565c0; }
   .prueba-tag.conflicting { background: var(--conf) !important; border-left-color: var(--conf-border) !important; color: #333 !important; }
   .prueba-tag.warning { outline: 2px dashed var(--warn-border); outline-offset: -2px; }
   .prueba-tag.otro { background: #eceff1 !important; border-left-color: #90a4ae !important; color: #455a64 !important; cursor: default; }
@@ -224,8 +232,10 @@
     <div class="meta" id="meta">Cargando MAESTRO…</div>
   </div>
   <div class="spacer"></div>
-  <span class="save-state" id="saveState">Sin cambios pendientes</span>
-  <button class="hbtn" id="btnReload" title="Volver a leer el MAESTRO">⟳ Recargar</button>
+  <span class="save-state" id="saveState">✓ MAESTRO al día</span>
+  <button class="hbtn" id="btnUndo" disabled title="Deshacer el último movimiento (Ctrl+Z)">↶ Deshacer</button>
+  <button class="hbtn primary" id="btnActualizar" disabled title="Enviar al MAESTRO las evaluaciones que tienes en esta página">⬆ ACTUALIZAR MAESTRO</button>
+  <button class="hbtn" id="btnReload" title="Volver a leer el MAESTRO (descarta los cambios no enviados)">⟳ Recargar</button>
   <a class="hbtn" id="lnkMaestro" href="#" target="_blank" rel="noopener">Abrir MAESTRO ↗</a>
 </div>
 
@@ -308,7 +318,10 @@ const S = {
   pend: 0,
   analisis: new Map(),
   sbTipo: 'todos',
-  ocultarCompletos: false
+  ocultarCompletos: false,
+  original: new Map(),  // "courseId|fecha" → evaluaciones (tokens) leídas del MAESTRO o último envío
+  historial: [],        // copias de S.evals antes de cada movimiento, para Deshacer
+  errEnvio: false
 };
 let DRAG = null;
 
@@ -325,11 +338,64 @@ function srv(fn, ...args) {
 
 function setSaving(delta, error) {
   S.pend = Math.max(0, S.pend + delta);
+  S.errEnvio = !!error;
+  actualizarEstado();
+}
+
+/* ---------- Cambios sin enviar (comparados con lo leído del MAESTRO) ---------- */
+function claveCelda(courseId, date) { return courseId + '|' + date; }
+/** Evaluaciones de cada celda (curso, fecha) en la página, sin el texto no reconocido. */
+function celdasActuales() {
+  const m = new Map();
+  S.evals.forEach(e => {
+    if (e.type === 'OTRO') return;
+    const k = claveCelda(e.courseId, e.date);
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(e.token);
+  });
+  return m;
+}
+function firmaTokens(l) { return (l || []).slice().sort().join('¦'); }
+/** Celdas cuyo contenido en la página difiere del MAESTRO: [{ courseId, date, tokens, original }]. */
+function celdasModificadas() {
+  const act = celdasActuales();
+  const keys = new Set([...act.keys(), ...S.original.keys()]);
+  const out = [];
+  keys.forEach(k => {
+    const a = act.get(k) || [], o = S.original.get(k) || [];
+    if (firmaTokens(a) === firmaTokens(o)) return;
+    const i = k.lastIndexOf('|');
+    out.push({ courseId: k.slice(0, i), date: k.slice(i + 1), tokens: a, original: o });
+  });
+  return out;
+}
+/** Evaluación que está en la página pero todavía no en el MAESTRO. */
+function esNueva(e) {
+  if (e.type === 'OTRO') return false;
+  return !(S.original.get(claveCelda(e.courseId, e.date)) || []).includes(e.token);
+}
+function fijarOriginal() {
+  S.original = new Map();
+  S.evals.forEach(e => {
+    if (e.type === 'OTRO') return;
+    const k = claveCelda(e.courseId, e.date);
+    if (!S.original.has(k)) S.original.set(k, []);
+    S.original.get(k).push(e.token);
+  });
+}
+/** Indicador de cambios sin enviar y estado de los botones Deshacer / ACTUALIZAR MAESTRO. */
+function actualizarEstado() {
   const el = document.getElementById('saveState');
-  el.classList.remove('saving', 'error');
-  if (error) { el.textContent = '⚠ Error al guardar'; el.classList.add('error'); return; }
-  if (S.pend > 0) { el.textContent = 'Guardando en MAESTRO…'; el.classList.add('saving'); }
-  else el.textContent = '✓ Guardado en MAESTRO';
+  const n = S.data ? celdasModificadas().length : 0;
+  el.classList.remove('saving', 'error', 'dirty');
+  if (S.pend > 0) { el.textContent = 'Enviando al MAESTRO…'; el.classList.add('saving'); }
+  else if (S.errEnvio && n) { el.textContent = `⚠ Error al enviar · ${n} celda(s) sin enviar`; el.classList.add('error'); }
+  else if (n) { el.textContent = `✎ ${n} celda(s) sin enviar al MAESTRO`; el.classList.add('dirty'); }
+  else el.textContent = '✓ MAESTRO al día';
+  const u = document.getElementById('btnUndo');
+  u.disabled = !S.historial.length || S.pend > 0;
+  u.title = S.historial.length ? 'Deshacer: ' + S.historial[S.historial.length - 1].desc + ' (Ctrl+Z)' : 'No hay movimientos para deshacer';
+  document.getElementById('btnActualizar').disabled = !n || S.pend > 0;
 }
 
 function toast(msg, err) {
@@ -350,6 +416,9 @@ async function cargar() {
     S.data = d;
     S.courses = new Map(d.courses.map(c => [c.id, c]));
     S.evals = d.evals.map(completarHora);
+    fijarOriginal();
+    S.historial = [];
+    S.errEnvio = false;
     S.feriados = mapaFeriados(d.feriados);
     S.fechasCol = new Set(d.fechasConColumna || []);
     S.meses = mesesEnRango(d.rango.inicio, d.rango.fin);
@@ -790,6 +859,7 @@ function renderTagGrupoEv(evs, kj) {
   });
   const conf = confs.length > 0;
   const pend = evs.some(e => e.pending);
+  const nuevo = evs.some(esNueva);
   const secs = evs.map(e => S.courses.get(e.courseId).seccion).join(',');
   const keys = evs.map(evKey).join('¦');
   const flags = [];
@@ -805,7 +875,7 @@ function renderTagGrupoEv(evs, kj) {
   const tip = [`${c0.codigo}-${secs} ${c0.titulo}`, `${TIPO_NOMBRE[e0.type] || e0.type} ${horaTxt} · ${DIAS_LARGO[dowISO(e0.date)]} ${fmtFecha(e0.date)} · ${evs.length} secciones juntas`,
     `Semestres: ${c0.cohorts.map(cohortLabel).join(', ') || '—'}`, ...confs.map(x => '⛔ ' + x), ...warns.map(x => '⚠ ' + x),
     '', 'Arrastra para mover todas las secciones · "Separar" para moverlas por separado'].join('\n');
-  return `<div class="prueba-tag prueba-grupo ${conf ? 'conflicting' : ''} ${!conf && warns.length ? 'warning' : ''} ${pend ? 'pending' : ''}"
+  return `<div class="prueba-tag prueba-grupo ${conf ? 'conflicting' : ''} ${!conf && warns.length ? 'warning' : ''} ${pend ? 'pending' : ''} ${nuevo ? 'nuevo' : ''}"
       draggable="${pend ? 'false' : 'true'}" data-evg="${esc(keys)}" style="${estiloCurso(c0, conf)}" title="${esc(tip)}">
     <div class="prueba-info">
       <span class="prueba-codigo">${esc(c0.codigo)}-${esc(secs)}</span>
@@ -871,10 +941,11 @@ function renderTag(e, claveJuntar) {
   if (a.flags.has('periodo')) flags.push('<span title="Examen fuera del período de exámenes">⏰</span>');
   if (!conf && a.warn.some(w => /^Mismo día/.test(w))) flags.push('<span title="Otra evaluación del mismo semestre ese día">👥</span>');
   const tip = [`${c.codigo}-${c.seccion} ${c.titulo}`, `${TIPO_NOMBRE[e.type] || e.type} ${e.sinHora ? 'sin hora' : e.inicio + '-' + e.fin} · ${DIAS_LARGO[dowISO(e.date)]} ${fmtFecha(e.date)}`,
+    esNueva(e) ? '✎ Sin enviar al MAESTRO (botón ACTUALIZAR MAESTRO)' : '',
     e.inferida ? `* En MAESTRO dice "${e.token}" sin hora; se asume el horario del curso. Muévela para escribir la hora.` : '',
     `Semestres: ${c.cohorts.map(cohortLabel).join(', ') || '—'}`,
     salaTexto(c, e.type) ? `Sala especial ${e.type === 'EXAM' ? 'EXAM' : 'PRUEB'}: ${salaTexto(c, e.type)}` : '', ...a.conf.map(x => '⛔ ' + x), ...a.warn.map(x => '⚠ ' + x)].filter(Boolean).join('\n');
-  return `<div class="prueba-tag ${conf ? 'conflicting' : ''} ${!conf && a.warn.length ? 'warning' : ''} ${e.pending ? 'pending' : ''}"
+  return `<div class="prueba-tag ${conf ? 'conflicting' : ''} ${!conf && a.warn.length ? 'warning' : ''} ${e.pending ? 'pending' : ''} ${esNueva(e) ? 'nuevo' : ''}"
       draggable="${e.pending ? 'false' : 'true'}" data-ev="${esc(evKey(e))}" style="${estiloCurso(c, conf)}" title="${esc(tip)}">
     <div class="prueba-info">
       <span class="prueba-codigo">${esc(c.codigo)}-${esc(c.seccion)}</span>
@@ -883,7 +954,7 @@ function renderTag(e, claveJuntar) {
       ${flags.length ? `<span class="prueba-flags">${flags.join('')}</span>` : ''}
       ${claveJuntar ? `<span><button class="mini-btn sep" data-junteval="${esc(claveJuntar)}" title="Volver a juntar las secciones de este curso">Juntar</button></span>` : ''}
     </div>
-    ${e.pending ? '' : `<button class="prueba-remove-btn" data-quitar="${esc(evKey(e))}" title="Quitar del MAESTRO">✕</button>`}
+    ${e.pending ? '' : `<button class="prueba-remove-btn" data-quitar="${esc(evKey(e))}" title="Quitar">✕</button>`}
   </div>`;
 }
 
@@ -891,6 +962,7 @@ function renderLeyenda() {
   return `<div class="calendar-legend">
     <div class="legend-item"><div class="legend-color" style="background:#FFCDD2;border-color:#d32f2f"></div>⛔ Tope (mismo semestre o misma sala especial, misma hora)</div>
     <div class="legend-item"><div class="legend-color" style="background:#e1f5fe;border-color:#81d4fa"></div>Período de exámenes</div>
+    <div class="legend-item"><div class="legend-color" style="box-shadow:inset 0 0 0 2px #1565c0"></div>✎ Cambio aún no enviado (botón ACTUALIZAR MAESTRO)</div>
     <div class="legend-item">🏫 Sala especial (tope o capacidad)</div>
     <div class="legend-item"><div class="legend-color" style="outline:2px dashed #f0ad4e;outline-offset:-2px"></div>Advertencia</div>
     <div class="legend-item">👥 Otra evaluación del mismo semestre ese día</div>
@@ -996,6 +1068,7 @@ function render() {
   }).join('');
   document.getElementById('btnLimpiar').style.display = (S.fEsp !== 'TODOS' || S.fSem.length || S.fBuscar) ? '' : 'none';
 
+  actualizarEstado();
   const content = document.getElementById('content');
   if (S.vista === 'resumen') {
     content.innerHTML = renderResumen();
@@ -1067,18 +1140,10 @@ async function programar(it, fecha) {
   const uniq = [...new Set(avisos)];
   if (uniq.length && !confirm(uniq.join('\n') + '\n\n¿Programar de todas formas?')) return;
 
-  items.forEach(x => S.evals.push({ courseId: x.courseId, date: x.date, type: x.type, inicio: x.inicio, fin: x.fin, token: token(x.type, x.inicio, x.fin), pending: true }));
-  render();
-  setSaving(1);
-  try {
-    const r = await srv('cevAgregar', items);
-    aplicarCeldas(r.cells);
-    setSaving(-1);
-  } catch (e) {
-    S.evals = S.evals.filter(x => !x.pending);
-    setSaving(-1, true);
-    toast('No se pudo guardar: ' + e.message, true);
-  }
+  if (!puedeEditar()) return;
+  const c0 = S.courses.get(items[0].courseId);
+  registrar(`${items.length === 1 ? c0.codigo + '-' + c0.seccion : items.length + ' secciones (' + c0.codigo + ')'} ${TIPO_LABEL[items[0].type]}: agregar ${fmtFecha(fecha)}`);
+  items.forEach(x => S.evals.push({ courseId: x.courseId, date: x.date, type: x.type, inicio: x.inicio, fin: x.fin, token: token(x.type, x.inicio, x.fin) }));
   render();
 }
 
@@ -1098,22 +1163,9 @@ async function mover(ev, fecha) {
   if (chocaBloqueo(fecha, ini, fin)) { toast(`${textoFeriado(feriadoDe(fecha))}: ${c.codigo}-${c.seccion} ${ini || ''}${fin ? '-' + fin : ''} cae en el horario bloqueado.`, true); return; }
   if (aviso && !confirm(aviso + '\n\n¿Mover de todas formas?')) return;
 
-  const origen = { courseId: c.id, codigo: c.codigo, seccion: c.seccion, date: ev.date, token: ev.token };
-  const destino = { date: fecha, type: ev.type, inicio: ini, fin: fin };
-  const idx = S.evals.indexOf(ev);
-  const antes = Object.assign({}, ev);
-  Object.assign(ev, { date: fecha, inicio: ini, fin: fin, token: token(ev.type, ini, fin), pending: true });
-  render();
-  setSaving(1);
-  try {
-    const r = await srv('cevMover', origen, destino);
-    aplicarCeldas(r.cells);
-    setSaving(-1);
-  } catch (e) {
-    if (idx >= 0) S.evals[idx] = antes;
-    setSaving(-1, true);
-    toast('No se pudo mover: ' + e.message, true);
-  }
+  if (!puedeEditar()) return;
+  registrar(`${c.codigo}-${c.seccion} ${TIPO_LABEL[ev.type]}: ${fmtFecha(ev.date)} → ${fmtFecha(fecha)}`);
+  Object.assign(ev, { date: fecha, inicio: ini, fin: fin, token: token(ev.type, ini, fin), inferida: false, sinHora: false });
   render();
 }
 
@@ -1141,55 +1193,84 @@ async function moverVarios(evs, fecha) {
   if (!lista.length) return;
   const u = [...new Set(avisos)];
   if (u.length && !confirm(u.join('\n') + '\n\n¿Mover de todas formas?')) return;
-  const antes = lista.map(x => ({ ev: x.ev, copia: Object.assign({}, x.ev) }));
-  lista.forEach(x => Object.assign(x.ev, { date: fecha, inicio: x.destino.inicio, fin: x.destino.fin, token: token(x.ev.type, x.destino.inicio, x.destino.fin), pending: true }));
-  render();
-  setSaving(1);
-  try {
-    const r = await srv('cevMoverVarios', lista.map(x => ({ item: x.item, destino: x.destino })));
-    aplicarCeldas(r.cells);
-    setSaving(-1);
-  } catch (e) {
-    antes.forEach(x => { const i = S.evals.indexOf(x.ev); if (i >= 0) S.evals[i] = x.copia; });
-    setSaving(-1, true);
-    toast('No se pudo mover: ' + e.message, true);
-  }
+  if (!puedeEditar()) return;
+  const e0 = lista[0].ev, c0 = S.courses.get(e0.courseId);
+  registrar(`${lista.length} secciones (${c0.codigo}) ${TIPO_LABEL[e0.type]}: ${fmtFecha(e0.date)} → ${fmtFecha(fecha)}`);
+  lista.forEach(x => Object.assign(x.ev, { date: fecha, inicio: x.destino.inicio, fin: x.destino.fin, token: token(x.ev.type, x.destino.inicio, x.destino.fin), inferida: false, sinHora: false }));
   render();
 }
 
-async function quitarVarios(evs) {
+function quitarVarios(evs) {
   if (evs.length === 1) return quitar(evs[0]);
-  const items = evs.map(ev => { const c = S.courses.get(ev.courseId); ev.pending = true; return { courseId: c.id, codigo: c.codigo, seccion: c.seccion, date: ev.date, token: ev.token }; });
-  render();
-  setSaving(1);
-  try {
-    const r = await srv('cevEliminarVarios', items);
-    aplicarCeldas(r.cells);
-    setSaving(-1);
-  } catch (e) {
-    evs.forEach(ev => ev.pending = false);
-    setSaving(-1, true);
-    toast('No se pudo quitar: ' + e.message, true);
-  }
+  if (!puedeEditar()) return;
+  const c0 = S.courses.get(evs[0].courseId);
+  registrar(`${evs.length} secciones (${c0.codigo}) ${TIPO_LABEL[evs[0].type] || ''}: quitar ${fmtFecha(evs[0].date)}`);
+  S.evals = S.evals.filter(x => !evs.includes(x));
   render();
 }
 function evsDeClaves(txt) { const ks = txt.split('¦'); return S.evals.filter(x => ks.includes(evKey(x))); }
 
-async function quitar(ev) {
+function quitar(ev) {
+  if (!puedeEditar()) return;
   const c = S.courses.get(ev.courseId);
-  const item = { courseId: c.id, codigo: c.codigo, seccion: c.seccion, date: ev.date, token: ev.token };
-  ev.pending = true;
+  registrar(`${c.codigo}-${c.seccion} ${TIPO_LABEL[ev.type] || ev.token}: quitar ${fmtFecha(ev.date)}`);
+  S.evals = S.evals.filter(x => x !== ev);
   render();
+}
+
+/* ---------- Deshacer / ACTUALIZAR MAESTRO ---------- */
+function puedeEditar() {
+  if (S.pend > 0) { toast('Espera a que termine el envío al MAESTRO.'); return false; }
+  return true;
+}
+/** Guarda una copia del estado antes de un movimiento, para poder deshacerlo. */
+function registrar(desc) {
+  S.historial.push({ evals: S.evals.map(e => Object.assign({}, e)), desc });
+  if (S.historial.length > 300) S.historial.shift();
+}
+function deshacer() {
+  if (!puedeEditar()) return;
+  const h = S.historial.pop();
+  if (!h) { toast('No hay movimientos para deshacer.'); return; }
+  S.evals = h.evals;
+  render();
+  toast('↶ Deshecho: ' + h.desc);
+}
+
+/** Envía al MAESTRO las celdas (curso, fecha) que difieren de lo leído. */
+async function actualizarMaestro(forzar) {
+  if (S.pend > 0) return;
+  const mods = celdasModificadas();
+  if (!mods.length) { toast('No hay cambios para enviar: la página coincide con el MAESTRO.'); return; }
+  const payload = mods.map(m => {
+    const c = S.courses.get(m.courseId);
+    return { courseId: m.courseId, codigo: c.codigo, seccion: c.seccion, date: m.date, tokens: m.tokens, original: m.original };
+  });
   setSaving(1);
+  let r;
   try {
-    const r = await srv('cevEliminar', item);
-    aplicarCeldas(r.cells);
-    setSaving(-1);
+    r = await srv('cevActualizarMaestro', payload, !!forzar);
   } catch (e) {
-    ev.pending = false;
     setSaving(-1, true);
-    toast('No se pudo quitar: ' + e.message, true);
+    toast('No se pudo actualizar el MAESTRO: ' + e.message + '\nTus cambios siguen en la página; puedes reintentar.', true);
+    render();
+    return;
   }
+  setSaving(-1);
+  if (r.conflictos && r.conflictos.length) {
+    const lista = r.conflictos.slice(0, 15).map(x => `• ${x.codigo}-${x.seccion} ${fmtFecha(x.date)}: ahora dice "${x.actual || '(vacío)'}"`).join('\n')
+      + (r.conflictos.length > 15 ? `\n… y ${r.conflictos.length - 15} más` : '');
+    const ok = confirm(`Estas celdas cambiaron en el MAESTRO desde que cargaste la página (alguien más las editó):\n\n${lista}\n\n`
+      + '¿Reemplazarlas con lo que tienes en la página?\n\nCancelar = no se envía nada. Con "Recargar" puedes ver la versión actual del MAESTRO (se pierden los cambios no enviados).');
+    if (ok) return actualizarMaestro(true);
+    render();
+    return;
+  }
+  aplicarCeldas(r.cells);
+  (r.cells || []).forEach(cell => {
+    S.original.set(claveCelda(cell.oldCourseId, cell.date), cell.entries.filter(en => en.type !== 'OTRO').map(en => en.token));
+  });
+  toast(`✓ MAESTRO actualizado: ${r.cells.length} celda(s)` + (r.replicadas ? ` y ${r.replicadas} en cursos no mandantes (LC)` : '') + '.');
   render();
 }
 
@@ -1437,8 +1518,20 @@ document.getElementById('btnLimpiar').addEventListener('click', () => {
   pintarSemestres(); render();
 });
 document.getElementById('btnReload').addEventListener('click', () => {
-  if (S.pend > 0) { toast('Espera a que termine de guardar.'); return; }
+  if (S.pend > 0) { toast('Espera a que termine el envío al MAESTRO.'); return; }
+  const n = S.data ? celdasModificadas().length : 0;
+  if (n && !confirm(`Tienes ${n} celda(s) con cambios sin enviar al MAESTRO.\nAl recargar se descartan y vuelves a lo que dice el MAESTRO.\n\n¿Recargar de todos modos?`)) return;
   cargar();
+});
+document.getElementById('btnUndo').addEventListener('click', deshacer);
+document.getElementById('btnActualizar').addEventListener('click', () => actualizarMaestro(false));
+document.addEventListener('keydown', e => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || String(e.key).toLowerCase() !== 'z') return;
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+  if (document.querySelector('.modal-bg')) return;
+  e.preventDefault();
+  deshacer();
 });
 function pintarSemestres() {
   document.getElementById('fSem').innerHTML = [1,2,3,4,5,6,7,8,9,10,11].map(n =>
@@ -1453,7 +1546,9 @@ document.getElementById('fSem').addEventListener('change', e => {
   S.fSem = nuevos.length === 11 ? [] : nuevos;
   pintarSemestres(); render();
 });
-window.addEventListener('beforeunload', e => { if (S.pend > 0) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('beforeunload', e => {
+  if (S.pend > 0 || (S.data && celdasModificadas().length)) { e.preventDefault(); e.returnValue = ''; }
+});
 
 function alturaBarra() { const t = document.querySelector('.toolbar'); return t ? t.offsetHeight : 64; }
 function fijarBarra() { document.documentElement.style.setProperty('--barra', alturaBarra() + 'px'); }
