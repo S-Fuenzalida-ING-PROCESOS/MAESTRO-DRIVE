@@ -10,9 +10,10 @@
  * - Horario: columnas Lunes..Viernes con el formato que ya usa MAESTRO:
  *     "CLAS 10:30-13:20", "AYUD 13:30-15:20, LAB/TALLER 15:30-17:20"
  *   Bloques de 50 min de 8:30 a 19:20.
- *   Cada cambio en la página reescribe la celda de ese curso y día, y copia
- *   el mismo texto a las filas NO mandantes de su lista cruzada (misma LC),
- *   para que mandante y no mandante no difieran en horario.
+ *   Los movimientos se hacen solo en la página (con "Deshacer"). El botón
+ *   ACTUALIZAR MAESTRO envía las celdas (curso, día) que cambiaron
+ *   (phrActualizarMaestro) y copia el mismo texto a las filas NO mandantes de
+ *   su lista cruzada (misma LC), para que mandante y no mandante no difieran.
  * - Disponibilidad docente: columnas LUNES..VIERNES.
  *
  * Reglas de disponibilidad (validación en la página):
@@ -297,6 +298,68 @@ function phrModificar(ops) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * Botón ACTUALIZAR MAESTRO.
+ * cambios: [{ courseId, codigo, seccion, dia (1-5),
+ *             bloques: {CLAS:[..], AYUD:[..], LABT:[..]}   ← lo que hay en la página
+ *             original: {CLAS:[..], AYUD:[..], LABT:[..]} }] ← lo que se leyó del MAESTRO
+ * Si alguna celda del MAESTRO ya no coincide con "original" (alguien la editó
+ * después de cargar la página), no escribe nada y devuelve { conflictos }, salvo
+ * que forzar = true. Conserva el texto no reconocido de cada celda.
+ */
+function phrActualizarMaestro(cambios, forzar) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const ctx = phrContexto_();
+    const plan = [], conflictos = [];
+    (cambios || []).forEach(cb => {
+      const dia = Number(cb.dia);
+      if (!(dia >= 1 && dia <= 5)) throw new Error('Día inválido: ' + cb.dia);
+      const row = phrUbicarFila_(ctx, cb);
+      const col = ctx.idx.horario[dia] + 1;
+      const cell = ctx.sh.getRange(row, col);
+      const texto = phrStr_(cell.getDisplayValue());
+      const actual = phrParsearCeldaHorario_(texto);
+      if (!forzar && !phrMismosBloques_(actual.bloques, cb.original)) {
+        conflictos.push({ codigo: phrStr_(cb.codigo), seccion: phrStr_(cb.seccion), dia, actual: texto });
+      }
+      plan.push({ cb, row, col, cell, actual, dia });
+    });
+    if (conflictos.length) return { ok: false, conflictos };
+
+    const cells = [];
+    let replicadas = 0;
+    plan.forEach(x => {
+      const texto = phrArmarCeldaHorario_({ bloques: phrLimpiarBloques_(x.cb.bloques), resto: x.actual.resto });
+      x.cell.setValue(texto);
+      phrFilasNoMandante_(ctx, x.row).forEach(r => { ctx.sh.getRange(r, x.col).setValue(texto); replicadas++; });
+      const nuevo = phrParsearCeldaHorario_(phrStr_(x.cell.getDisplayValue()));
+      cells.push({ courseId: String(x.row), oldCourseId: String(x.cb.courseId), dia: x.dia, bloques: nuevo.bloques, resto: nuevo.resto });
+    });
+    SpreadsheetApp.flush();
+    return { ok: true, cells, replicadas };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Deja solo índices de bloque válidos, sin repetir y ordenados, por tipo. */
+function phrLimpiarBloques_(b) {
+  const out = { CLAS: [], AYUD: [], LABT: [] };
+  Object.keys(out).forEach(t => {
+    const set = new Set();
+    ((b && b[t]) || []).forEach(i => { i = Number(i); if (Number.isInteger(i) && i >= 0 && i < PHR_CONFIG.BLOQUES.length) set.add(i); });
+    out[t] = Array.from(set).sort((x, y) => x - y);
+  });
+  return out;
+}
+
+function phrMismosBloques_(a, b) {
+  const x = phrLimpiarBloques_(a), y = phrLimpiarBloques_(b);
+  return Object.keys(x).every(t => x[t].join(',') === y[t].join(','));
 }
 
 function phrUbicarFila_(ctx, it) {

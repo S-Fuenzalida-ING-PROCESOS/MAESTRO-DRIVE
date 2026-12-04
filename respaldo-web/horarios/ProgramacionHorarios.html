@@ -20,6 +20,12 @@
   .save-state { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 12px; background: rgba(255,255,255,.18); }
   .save-state.saving { background: #ffd54f; color: #333; }
   .save-state.error { background: #ef5350; }
+  .save-state.dirty { background: #ff9800; color: #fff; }
+  .hbtn:disabled { opacity: .45; cursor: default; }
+  .hbtn:disabled:hover { background: rgba(255,255,255,.18); }
+  .hbtn.primary { background: #ffd54f; color: #3a2a00; border-color: #ffca28; font-weight: 800; }
+  .hbtn.primary:not(:disabled):hover { background: #ffca28; }
+  .hbtn.primary:disabled:hover { background: #ffd54f; }
 
   .toolbar { background: #fff; padding: 10px 20px; display: flex; flex-wrap: wrap; gap: 12px 22px; align-items: center; box-shadow: 0 2px 6px rgba(0,0,0,.06); position: sticky; top: 0; z-index: 20; }
   .seg { display: inline-flex; border: 1px solid #d5d8f0; border-radius: 7px; overflow: hidden; }
@@ -77,6 +83,8 @@
   .hr-tag.conflicting { background: var(--conf) !important; border-left-color: var(--conf-border) !important; color: #333 !important; }
   .hr-tag.warning { outline: 2px dashed var(--warn-border); outline-offset: -2px; }
   .hr-tag.pending { opacity: .5; }
+  .hr-tag.nuevo { box-shadow: inset 0 0 0 2px #1565c0; }
+  .hr-tag.nuevo .h-cod::after { content: ' ✎'; color: #1565c0; }
   .hr-tag.dim { opacity: .25; }
   /* Vista con nombres (como la web app): una tarjeta por bloque */
   body:not(.compacto) .cell { flex-direction: column; flex-wrap: nowrap; gap: 5px; padding: 5px; }
@@ -200,8 +208,10 @@
     <div class="meta" id="meta">Cargando MAESTRO…</div>
   </div>
   <div class="spacer"></div>
-  <span class="save-state" id="saveState">Sin cambios pendientes</span>
-  <button class="hbtn" id="btnReload">⟳ Recargar</button>
+  <span class="save-state" id="saveState">✓ MAESTRO al día</span>
+  <button class="hbtn" id="btnUndo" disabled title="Deshacer el último movimiento (Ctrl+Z)">↶ Deshacer</button>
+  <button class="hbtn primary" id="btnActualizar" disabled title="Enviar al MAESTRO el horario que tienes en esta página">⬆ ACTUALIZAR MAESTRO</button>
+  <button class="hbtn" id="btnReload" title="Volver a leer el MAESTRO (descarta los cambios no enviados)">⟳ Recargar</button>
   <a class="hbtn" id="lnkMaestro" href="#" target="_blank" rel="noopener">Abrir MAESTRO ↗</a>
 </div>
 
@@ -260,7 +270,10 @@ const PC = 'PLAN COMÚN';
 const S = {
   data: null, courses: new Map(), vista: 'grilla', grupo: 'plan_comun',
   fEsp: 'TODOS', fSem: [], fBuscar: '', sbTipo: 'todos', ocultarCompletos: false,
-  revisiones: {}, acept: new Map(), jornada: new Set(), separados: new Set(), sepGrid: new Set(), nDrop: 1, compacto: false, pend: 0, placed: [], analisis: new Map(), pendientes: new Set()
+  revisiones: {}, acept: new Map(), jornada: new Set(), separados: new Set(), sepGrid: new Set(), nDrop: 1, compacto: false, pend: 0, placed: [], analisis: new Map(), pendientes: new Set(),
+  original: new Map(),   // horario leído del MAESTRO (o último enviado), por curso
+  historial: [],         // movimientos hechos en la página, para Deshacer
+  errEnvio: false
 };
 let DRAG = null;
 
@@ -275,11 +288,22 @@ function srv(fn, ...args) {
 }
 function setSaving(d, err) {
   S.pend = Math.max(0, S.pend + d);
+  S.errEnvio = !!err;
+  actualizarEstado();
+}
+/** Indicador de cambios sin enviar y estado de los botones Deshacer / ACTUALIZAR MAESTRO. */
+function actualizarEstado() {
   const el = document.getElementById('saveState');
-  el.classList.remove('saving', 'error');
-  if (err) { el.textContent = '⚠ Error al guardar'; el.classList.add('error'); return; }
-  if (S.pend > 0) { el.textContent = 'Guardando en MAESTRO…'; el.classList.add('saving'); }
-  else el.textContent = '✓ Guardado en MAESTRO';
+  const n = S.data ? celdasModificadas().length : 0;
+  el.classList.remove('saving', 'error', 'dirty');
+  if (S.pend > 0) { el.textContent = 'Enviando al MAESTRO…'; el.classList.add('saving'); }
+  else if (S.errEnvio && n) { el.textContent = `⚠ Error al enviar · ${n} celda(s) sin enviar`; el.classList.add('error'); }
+  else if (n) { el.textContent = `✎ ${n} celda(s) sin enviar al MAESTRO`; el.classList.add('dirty'); }
+  else el.textContent = '✓ MAESTRO al día';
+  const u = document.getElementById('btnUndo');
+  u.disabled = !S.historial.length || S.pend > 0;
+  u.title = S.historial.length ? 'Deshacer: ' + S.historial[S.historial.length - 1].desc + ' (Ctrl+Z)' : 'No hay movimientos para deshacer';
+  document.getElementById('btnActualizar').disabled = !n || S.pend > 0;
 }
 function toast(msg, tipo) {
   const t = document.createElement('div');
@@ -296,6 +320,9 @@ async function cargar() {
     const d = await srv('phrObtenerDatos');
     S.data = d;
     S.courses = new Map(d.courses.map(c => [c.id, c]));
+    S.original = new Map(d.courses.map(c => [c.id, clonar(c.sched)]));
+    S.historial = [];
+    S.errEnvio = false;
     S.revisiones = d.revisiones || {};
     // Profesores JORNADA: hoja JORNADAS (si se configuró) + columna "JORNADA / HONORARIO" del MAESTRO
     S.jornada = new Set((d.jornadaRuts || []).concat(d.courses.filter(c => c.jornada && c.prof1.rut).map(c => c.prof1.rut)));
@@ -320,6 +347,29 @@ function bloqueTxt(b) { const x = bloque(b); return x.inicio + '-' + x.fin; }
 function cohortLabel(c) { return (c.major === PC ? 'PC' : c.major) + ' ' + c.token; }
 function pk(p) { return p.courseId + '|' + p.dia + '|' + p.type + '|' + p.b; }
 function nombreCurso(c) { return c.codigo + '-' + c.seccion; }
+function clonar(x) { return JSON.parse(JSON.stringify(x)); }
+function firmaDia(s) { return TIPOS.map(t => ((s && s[t]) || []).slice().sort((a, b) => a - b).join(',')).join('|'); }
+/** Celdas (curso, día) cuyo horario en la página difiere del que tiene el MAESTRO. */
+function celdasModificadas() {
+  const out = [];
+  S.courses.forEach(c => {
+    const o = S.original.get(c.id);
+    if (!o) return;
+    for (let d = 1; d <= 5; d++) if (firmaDia(c.sched[d]) !== firmaDia(o[d])) out.push({ c, dia: d });
+  });
+  return out;
+}
+function cursoModificado(c) {
+  const o = S.original.get(c.id);
+  if (!o) return false;
+  for (let d = 1; d <= 5; d++) if (firmaDia(c.sched[d]) !== firmaDia(o[d])) return true;
+  return false;
+}
+/** Bloque que está en la página pero todavía no en el MAESTRO. */
+function esNuevo(p) {
+  const o = S.original.get(p.courseId);
+  return !!o && !((o[p.dia] && o[p.dia][p.type]) || []).includes(p.b);
+}
 
 /* ===================================================================
  * Grupos / filtros (iguales al calendario de evaluaciones)
@@ -771,12 +821,13 @@ function renderTagGrupo(ps, k) {
   });
   const conf = confs.length > 0;
   const pend = keys.some(x => S.pendientes.has(x));
+  const nuevo = ps.some(esNuevo);
   const secs = ps.map(p => S.courses.get(p.courseId).seccion).join(',');
   const p = ps[0];
   const tip = [`${c0.codigo}-${secs} ${c0.titulo}`, `${TIPO_NOMBRE[p.type]} · ${DIAS[p.dia]} ${bloqueTxt(p.b)} · ${ps.length} secciones juntas`,
     `Semestres: ${c0.cohorts.map(cohortLabel).join(', ') || '—'}`, ...confs.map(x => '⛔ ' + x), ...warns.map(x => '🔒 ' + x),
     '', 'Arrastra para mover todas las secciones · "Separar" para moverlas por separado'].join('\n');
-  return `<div class="hr-tag hr-grupo ${conf ? 'conflicting' : ''} ${!conf && warns.length ? 'warning' : ''} ${pend ? 'pending' : ''}"
+  return `<div class="hr-tag hr-grupo ${conf ? 'conflicting' : ''} ${!conf && warns.length ? 'warning' : ''} ${pend ? 'pending' : ''} ${nuevo ? 'nuevo' : ''}"
       draggable="${pend ? 'false' : 'true'}" data-g="${esc(keys.join(';'))}" style="${estiloCurso(c0, conf, true)}" title="${esc(tip)}">
     <span class="h-cod">${esc(c0.codigo)}-${esc(secs)}${conf ? ' ⛔' : ''}</span>
     <span class="h-tit">${esc(c0.titulo)}</span>
@@ -793,9 +844,10 @@ function renderTag(p, claveJuntar) {
   const acep = a.conf.length > 0 && aceptado(c);
   const conf = a.conf.length > 0 && !acep;
   const pend = S.pendientes.has(pk(p));
-  const tip = [`${nombreCurso(c)} ${c.titulo}`, `${TIPO_NOMBRE[p.type]} · ${DIAS[p.dia]} ${bloqueTxt(p.b)}`,
+  const nuevo = esNuevo(p);
+  const tip = [`${nombreCurso(c)} ${c.titulo}`, `${TIPO_NOMBRE[p.type]} · ${DIAS[p.dia]} ${bloqueTxt(p.b)}${nuevo ? ' · ✎ sin enviar al MAESTRO' : ''}`,
     `Semestres: ${c.cohorts.map(cohortLabel).join(', ') || '—'}`, ...a.conf.map(x => '⛔ ' + x), ...a.warn.map(x => '🔒 ' + x)].join('\n');
-  return `<div class="hr-tag ${conf ? 'conflicting' : ''} ${acep ? 'aceptado' : ''} ${!conf && !acep && a.warn.length ? 'warning' : ''} ${pend ? 'pending' : ''}"
+  return `<div class="hr-tag ${conf ? 'conflicting' : ''} ${acep ? 'aceptado' : ''} ${!conf && !acep && a.warn.length ? 'warning' : ''} ${pend ? 'pending' : ''} ${nuevo ? 'nuevo' : ''}"
       draggable="${pend ? 'false' : 'true'}" data-p="${esc(pk(p))}" style="${estiloCurso(c, conf, true)}" title="${esc(tip)}">
     <span class="h-cod">${esc(nombreCurso(c))}${conf ? ' ⛔' : ''}</span>
     <span class="h-tit">${esc(c.titulo)}</span>
@@ -822,6 +874,7 @@ function renderLeyenda() {
   return `<div class="legend">
     <div class="legend-item"><div class="legend-color" style="background:#FFCDD2;border-color:#d32f2f"></div>⛔ Tope: mismo semestre, profesor, sala especial o fuera de disponibilidad</div>
     <div class="legend-item"><div class="legend-color" style="outline:2px dashed #f0ad4e;outline-offset:-2px"></div>🔒 Horario protegido</div>
+    <div class="legend-item"><div class="legend-color" style="box-shadow:inset 0 0 0 2px #1565c0"></div>✎ Cambio aún no enviado (botón ACTUALIZAR MAESTRO)</div>
     <div class="legend-item">Al arrastrar: <span style="background:#c8f7c5;padding:0 5px;border-radius:3px">disponible</span>
       <span style="background:#fff3c4;padding:0 5px;border-radius:3px">genera tope/aviso</span>
       <span style="background:#ffd6d6;padding:0 5px;border-radius:3px">fuera de disponibilidad</span></div>
@@ -864,7 +917,9 @@ function calcularAceptaciones() {
     clearTimeout(S._tLimpia);
     S._tLimpia = setTimeout(() => {
       if (S.pend > 0) return;
-      const siguen = vencidas.filter(k => { const c = [...S.courses.values()].find(x => claveRev(x) === k); return c && S.revisiones[k] && !S.acept.has(c.id); });
+      // Solo se borran aceptaciones de cursos cuyo horario en la página es el del MAESTRO:
+      // un cambio de prueba (sin enviar) no debe hacer perder una aceptación.
+      const siguen = vencidas.filter(k => { const c = [...S.courses.values()].find(x => claveRev(x) === k); return c && S.revisiones[k] && !S.acept.has(c.id) && !cursoModificado(c); });
       if (!siguen.length) return;
       siguen.forEach(k => delete S.revisiones[k]);
       srv('phrLimpiarRevisiones', siguen).catch(() => {});
@@ -989,6 +1044,7 @@ function render() {
   bp.style.display = totPend ? '' : 'none';
   bp.innerHTML = `⏳ ${totPend} con horas sin programar`;
   document.getElementById('btnLimpiar').style.display = (S.fEsp !== 'TODOS' || S.fSem.length || S.fBuscar) ? '' : 'none';
+  actualizarEstado();
   const content = document.getElementById('content');
   if (S.vista === 'resumen') { content.innerHTML = avisoSinMandante() + renderResumen(); return; }
   content.innerHTML = avisoSinMandante() + `<div class="layout"><div>${renderGrilla()}${renderLeyenda()}</div><div class="sidebar-wrap">${renderSidebar()}</div></div>`;
@@ -996,44 +1052,89 @@ function render() {
 }
 
 /* ===================================================================
- * Cambios (se escriben en MAESTRO)
+ * Cambios: se hacen solo en la página. Se envían al MAESTRO con el botón
+ * ACTUALIZAR MAESTRO; Deshacer revierte el último movimiento.
  * =================================================================== */
-async function enviar(ops, mensajesOk) {
-  // aplicar local (optimista)
+function enviar(ops, mensajesOk) {
+  if (S.pend > 0) { toast('Espera a que termine el envío al MAESTRO.'); return; }
+  const ids = [...new Set(ops.map(o => o.courseId))];
+  const antes = ids.map(id => [id, clonar(S.courses.get(id).sched)]);
   ops.forEach(op => {
     const c = S.courses.get(op.courseId);
-    const set = new Set(c.sched[op.dia][op.type]);
+    const set = new Set(c.sched[op.dia][op.type] || []);
     if (op.accion === 'remove') set.delete(op.bloque); else set.add(op.bloque);
     c.sched[op.dia][op.type] = [...set].sort((a, b) => a - b);
-    if (op.accion === 'add') S.pendientes.add(op.courseId + '|' + op.dia + '|' + op.type + '|' + op.bloque);
   });
+  S.historial.push({ antes, desc: describirOps(ops) });
+  if (S.historial.length > 300) S.historial.shift();
   render();
-  if (mensajesOk && mensajesOk.length) toast(mensajesOk.join('\n'), 'warn');
+  if (mensajesOk && mensajesOk.length) toast(mensajesOk.join('\n') + '\n\nPuedes revertirlo con ↶ Deshacer.', 'warn');
+}
+
+/** Texto corto del movimiento, para el botón y el aviso de Deshacer. */
+function describirOps(ops) {
+  const porCurso = new Map();
+  ops.forEach(o => {
+    const k = o.courseId + '|' + o.type;
+    if (!porCurso.has(k)) porCurso.set(k, { c: S.courses.get(o.courseId), type: o.type, add: [], rem: [] });
+    porCurso.get(k)[o.accion === 'remove' ? 'rem' : 'add'].push(DIAS_CORTO[o.dia] + ' ' + bloqueTxt(o.bloque));
+  });
+  const l = [...porCurso.values()];
+  const x = l[0];
+  const quien = l.length === 1 ? `${nombreCurso(x.c)} ${TIPO_CORTO[x.type]}` : `${l.length} secciones (${x.c.codigo} ${TIPO_CORTO[x.type]}…)`;
+  if (x.rem.length && x.add.length) return `${quien}: ${x.rem.join(', ')} → ${x.add.join(', ')}`;
+  if (x.rem.length) return `${quien}: quitar ${x.rem.join(', ')}`;
+  return `${quien}: agregar ${x.add.join(', ')}`;
+}
+
+function deshacer() {
+  if (S.pend > 0) { toast('Espera a que termine el envío al MAESTRO.'); return; }
+  const h = S.historial.pop();
+  if (!h) { toast('No hay movimientos para deshacer.'); return; }
+  h.antes.forEach(([id, sched]) => { const c = S.courses.get(id); if (c) c.sched = sched; });
+  render();
+  toast('↶ Deshecho: ' + h.desc);
+}
+
+/** Envía al MAESTRO las celdas (curso, día) que difieren de lo leído. */
+async function actualizarMaestro(forzar) {
+  if (S.pend > 0) return;
+  const mods = celdasModificadas();
+  if (!mods.length) { toast('No hay cambios para enviar: la página coincide con el MAESTRO.'); return; }
+  const payload = mods.map(({ c, dia }) => ({
+    courseId: c.id, codigo: c.codigo, seccion: c.seccion, dia,
+    bloques: c.sched[dia], original: S.original.get(c.id)[dia]
+  }));
   setSaving(1);
+  let r;
   try {
-    const r = await srv('phrModificar', ops.map(o => {
-      const c = S.courses.get(o.courseId);
-      return { courseId: c.id, codigo: c.codigo, seccion: c.seccion, dia: o.dia, type: o.type, bloque: o.bloque, accion: o.accion };
-    }));
-    (r.cells || []).forEach(cell => {
-      const c = S.courses.get(cell.oldCourseId);
-      if (!c) return;
-      c.sched[cell.dia] = cell.bloques;
-      if (cell.oldCourseId !== cell.courseId) { toast('Las filas del MAESTRO cambiaron de posición. Recargando…'); setTimeout(cargar, 800); }
-    });
-    ops.forEach(op => S.pendientes.delete(op.courseId + '|' + op.dia + '|' + op.type + '|' + op.bloque));
-    setSaving(-1);
+    r = await srv('phrActualizarMaestro', payload, !!forzar);
   } catch (e) {
-    ops.forEach(op => {
-      const c = S.courses.get(op.courseId);
-      const set = new Set(c.sched[op.dia][op.type]);
-      if (op.accion === 'remove') set.add(op.bloque); else set.delete(op.bloque);
-      c.sched[op.dia][op.type] = [...set].sort((a, b) => a - b);
-      S.pendientes.delete(op.courseId + '|' + op.dia + '|' + op.type + '|' + op.bloque);
-    });
     setSaving(-1, true);
-    toast('No se pudo guardar: ' + e.message, 'err');
+    toast('No se pudo actualizar el MAESTRO: ' + e.message + '\nTus cambios siguen en la página; puedes reintentar.', 'err');
+    render();
+    return;
   }
+  setSaving(-1);
+  if (r.conflictos && r.conflictos.length) {
+    const lista = r.conflictos.slice(0, 15).map(x => `• ${x.codigo}-${x.seccion} ${DIAS[x.dia]}: ahora dice "${x.actual || '(vacío)'}"`).join('\n')
+      + (r.conflictos.length > 15 ? `\n… y ${r.conflictos.length - 15} más` : '');
+    const ok = confirm(`Estas celdas cambiaron en el MAESTRO desde que cargaste la página (alguien más las editó):\n\n${lista}\n\n`
+      + '¿Reemplazarlas con lo que tienes en la página?\n\nCancelar = no se envía nada. Con "Recargar" puedes ver la versión actual del MAESTRO (se pierden los cambios no enviados).');
+    if (ok) return actualizarMaestro(true);
+    render();
+    return;
+  }
+  let movidas = false;
+  (r.cells || []).forEach(cell => {
+    const c = S.courses.get(cell.oldCourseId);
+    if (!c) return;
+    c.sched[cell.dia] = clonar(cell.bloques);
+    S.original.get(c.id)[cell.dia] = clonar(cell.bloques);
+    if (cell.oldCourseId !== cell.courseId) movidas = true;
+  });
+  toast(`✓ MAESTRO actualizado: ${r.cells.length} celda(s)` + (r.replicadas ? ` y ${r.replicadas} en cursos no mandantes (LC)` : '') + '.');
+  if (movidas) { toast('Las filas del MAESTRO cambiaron de posición. Recargando…'); setTimeout(cargar, 800); }
   render();
 }
 
@@ -1281,7 +1382,21 @@ document.getElementById('btnLimpiar').addEventListener('click', () => {
   document.getElementById('fEsp').value = 'TODOS'; document.getElementById('fBuscar').value = '';
   pintarSemestres(); render();
 });
-document.getElementById('btnReload').addEventListener('click', () => { if (S.pend > 0) { toast('Espera a que termine de guardar.'); return; } cargar(); });
+document.getElementById('btnReload').addEventListener('click', () => {
+  if (S.pend > 0) { toast('Espera a que termine el envío al MAESTRO.'); return; }
+  const n = S.data ? celdasModificadas().length : 0;
+  if (n && !confirm(`Tienes ${n} celda(s) con cambios sin enviar al MAESTRO.\nAl recargar se descartan y vuelves al horario del MAESTRO.\n\n¿Recargar de todos modos?`)) return;
+  cargar();
+});
+document.getElementById('btnUndo').addEventListener('click', deshacer);
+document.getElementById('btnActualizar').addEventListener('click', () => actualizarMaestro(false));
+document.addEventListener('keydown', e => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || String(e.key).toLowerCase() !== 'z') return;
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+  e.preventDefault();
+  deshacer();
+});
 function pintarSemestres() {
   document.getElementById('fSem').innerHTML = [1,2,3,4,5,6,7,8,9,10,11].map(n =>
     `<label><input type="checkbox" data-sem="${n}" ${S.fSem.length === 0 || S.fSem.includes(n) ? 'checked' : ''}>${n}</label>`).join('');
@@ -1295,7 +1410,9 @@ document.getElementById('fSem').addEventListener('change', e => {
   S.fSem = nv.length === 11 ? [] : nv;
   pintarSemestres(); render();
 });
-window.addEventListener('beforeunload', e => { if (S.pend > 0) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('beforeunload', e => {
+  if (S.pend > 0 || (S.data && celdasModificadas().length)) { e.preventDefault(); e.returnValue = ''; }
+});
 function fijarBarra() { const t = document.querySelector('.toolbar'); document.documentElement.style.setProperty('--barra', (t ? t.offsetHeight : 64) + 'px'); }
 window.addEventListener('resize', fijarBarra);
 if (window.ResizeObserver) new ResizeObserver(fijarBarra).observe(document.querySelector('.toolbar'));
